@@ -71,11 +71,14 @@ func tarPath(path string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", path, err)
 	}
+	return tarPathAs(path, info.Name())
+}
 
+func tarPathAs(path, archiveRoot string) (io.ReadCloser, error) {
 	pr, pw := io.Pipe()
 	go func() {
 		tw := tar.NewWriter(pw)
-		err := writeTarResource(tw, path, info.Name())
+		err := writeTarResource(tw, path, archiveRoot)
 		closeErr := tw.Close()
 		if err == nil {
 			err = closeErr
@@ -146,6 +149,9 @@ func writeTarEntry(tw *tar.Writer, sourcePath, archiveName string, info fs.FileI
 }
 
 func untarIntoDirectory(r io.Reader, destDir string) error {
+	if _, err := ensureRealDirectory(destDir, 0o755); err != nil {
+		return err
+	}
 	tr := tar.NewReader(r)
 	for {
 		header, err := tr.Next()
@@ -161,7 +167,7 @@ func untarIntoDirectory(r io.Reader, destDir string) error {
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := ensureExtractedDirectory(target, os.FileMode(header.Mode)); err != nil {
+			if _, err := ensureRealDirectory(target, os.FileMode(header.Mode)); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
@@ -180,40 +186,60 @@ func untarIntoDirectory(r io.Reader, destDir string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			if err := ensureExtractedParentDir(target); err != nil {
-				return err
-			}
-			if _, err := os.Lstat(target); err == nil {
-				return fmt.Errorf("refusing to overwrite existing path %s", target)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err := os.Symlink(header.Linkname, target); err != nil {
-				return err
-			}
+			return fmt.Errorf("symbolic links are not supported when copying to the host: %s", header.Name)
 		case tar.TypeLink:
-			if err := ensureExtractedParentDir(target); err != nil {
-				return err
-			}
-			if _, err := os.Lstat(target); err == nil {
-				return fmt.Errorf("refusing to overwrite existing path %s", target)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			linkTarget, err := archiveTargetPath(destDir, header.Linkname)
-			if err != nil {
-				return err
-			}
-			if _, err := os.Lstat(linkTarget); err != nil {
-				return fmt.Errorf("hard link target %s does not exist", linkTarget)
-			}
-			if err := os.Link(linkTarget, target); err != nil {
-				return err
-			}
+			return fmt.Errorf("hard links are not supported when copying to the host: %s", header.Name)
 		default:
 			return fmt.Errorf("unsupported tar entry type %q for %s", string(header.Typeflag), header.Name)
 		}
 	}
+}
+
+func untarSingleFileToPath(r io.Reader, destPath string) error {
+	if err := ensureSingleFileTarget(destPath); err != nil {
+		return err
+	}
+
+	tr := tar.NewReader(r)
+	header, err := tr.Next()
+	if errors.Is(err, io.EOF) {
+		return errors.New("archive did not contain a file")
+	}
+	if err != nil {
+		return err
+	}
+	switch header.Typeflag {
+	case tar.TypeReg, tar.TypeRegA:
+	default:
+		return fmt.Errorf("only regular files are supported when copying to a host file target: %s", header.Name)
+	}
+
+	file, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(header.Mode))
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(destPath)
+		}
+	}()
+	if _, err := io.Copy(file, tr); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+
+	if _, err := tr.Next(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("archive contained multiple entries")
+		}
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func archiveTargetPath(destDir, name string) (string, error) {
@@ -233,12 +259,28 @@ func archiveTargetPath(destDir, name string) (string, error) {
 }
 
 func ensureExtractedParentDir(path string) error {
-	return ensureExtractedDirectory(filepath.Dir(path), 0o755)
+	_, err := ensureRealDirectory(filepath.Dir(path), 0o755)
+	return err
 }
 
-func ensureExtractedDirectory(path string, perm os.FileMode) error {
-	info, err := os.Stat(path)
+func ensureRealDirectory(path string, perm os.FileMode) (string, error) {
+	path = filepath.Clean(path)
+	if err := ensureRealDirectoryPath(filepath.Clean(path), perm); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func ensureRealDirectoryPath(path string, perm os.FileMode) error {
+	info, err := os.Lstat(path)
 	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path %s must not be a symbolic link", path)
+		}
 		if !info.IsDir() {
 			return fmt.Errorf("path %s exists and is not a directory", path)
 		}
@@ -247,5 +289,21 @@ func ensureExtractedDirectory(path string, perm os.FileMode) error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.MkdirAll(path, perm)
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := ensureRealDirectoryPath(parent, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.Mkdir(path, perm)
+}
+
+func ensureSingleFileTarget(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("path %s already exists", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err := ensureRealDirectory(filepath.Dir(path), 0o755)
+	return err
 }

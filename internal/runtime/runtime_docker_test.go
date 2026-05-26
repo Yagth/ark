@@ -3,6 +3,8 @@ package runtime
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -52,5 +54,49 @@ func TestStreamDockerBuildEmitsStatusWithNewline(t *testing.T) {
 	want := "Step 1/2 : FROM scratchPulling fs layer\n"
 	if out.String() != want {
 		t.Fatalf("output mismatch:\n got %q\nwant %q", out.String(), want)
+	}
+}
+
+func TestExistingHostDirRejectsSymlink(t *testing.T) {
+	destRoot := t.TempDir()
+	realDir := filepath.Join(destRoot, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	linkDir := filepath.Join(destRoot, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, err := existingHostDir(linkDir)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "must not be a symbolic link") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestClassifyHostCopyTargetTreatsMissingLeafAsFileTarget(t *testing.T) {
+	destPath := filepath.Join(t.TempDir(), "report.txt")
+
+	kind, err := classifyHostCopyTarget(destPath)
+	if err != nil {
+		t.Fatalf("classifyHostCopyTarget: %v", err)
+	}
+	if kind != hostCopyTargetFile {
+		t.Fatalf("kind = %v, want %v", kind, hostCopyTargetFile)
+	}
+}
+
+func TestClassifyHostCopyTargetTreatsDirectoryAsDirectoryTarget(t *testing.T) {
+	destDir := t.TempDir()
+
+	kind, err := classifyHostCopyTarget(destDir)
+	if err != nil {
+		t.Fatalf("classifyHostCopyTarget: %v", err)
+	}
+	if kind != hostCopyTargetDirectory {
+		t.Fatalf("kind = %v, want %v", kind, hostCopyTargetDirectory)
 	}
 }

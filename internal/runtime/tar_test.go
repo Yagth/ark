@@ -55,6 +55,25 @@ func TestTarPathPreservesDirectoryBasename(t *testing.T) {
 	}
 }
 
+func TestTarPathAsRebasesSingleFileName(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "dave.txt")
+	if err := os.WriteFile(source, []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	archive, err := tarPathAs(source, "report.txt")
+	if err != nil {
+		t.Fatalf("tarPathAs: %v", err)
+	}
+	defer archive.Close()
+
+	names := readArchiveNames(t, archive)
+	if !reflect.DeepEqual(names, []string{"report.txt"}) {
+		t.Fatalf("archive names mismatch:\n got: %v\nwant: %v", names, []string{"report.txt"})
+	}
+}
+
 func TestUntarIntoDirectoryRejectsEscapingEntry(t *testing.T) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -113,16 +132,6 @@ func TestUntarIntoDirectoryRejectsExistingFileOverwrite(t *testing.T) {
 }
 
 func TestUntarIntoDirectoryRejectsExistingPathForSymlink(t *testing.T) {
-	destDir := t.TempDir()
-	target := filepath.Join(destDir, "link")
-	if err := os.MkdirAll(target, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	sentinel := filepath.Join(target, "keep.txt")
-	if err := os.WriteFile(sentinel, []byte("keep\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "real.txt"}); err != nil {
@@ -132,25 +141,16 @@ func TestUntarIntoDirectoryRejectsExistingPathForSymlink(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	err := untarIntoDirectory(bytes.NewReader(buf.Bytes()), destDir)
+	err := untarIntoDirectory(bytes.NewReader(buf.Bytes()), t.TempDir())
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if !strings.Contains(err.Error(), "refusing to overwrite existing path") {
+	if !strings.Contains(err.Error(), "symbolic links are not supported") {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	data, err := os.ReadFile(sentinel)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
-	if string(data) != "keep\n" {
-		t.Fatalf("existing directory contents changed: %q", string(data))
 	}
 }
 
-func TestUntarIntoDirectoryCreatesHardLink(t *testing.T) {
-	destDir := t.TempDir()
-
+func TestUntarIntoDirectoryRejectsHardLink(t *testing.T) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	payload := []byte("hello\n")
@@ -167,27 +167,122 @@ func TestUntarIntoDirectoryCreatesHardLink(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	if err := untarIntoDirectory(bytes.NewReader(buf.Bytes()), destDir); err != nil {
-		t.Fatalf("untarIntoDirectory: %v", err)
+	err := untarIntoDirectory(bytes.NewReader(buf.Bytes()), t.TempDir())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "hard links are not supported") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestUntarIntoDirectoryRejectsSymlinkParent(t *testing.T) {
+	destDir := t.TempDir()
+	outside := t.TempDir()
+	linkPath := filepath.Join(destDir, "subdir")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
 	}
 
-	original := filepath.Join(destDir, "dist", "file.txt")
-	linked := filepath.Join(destDir, "dist", "file-link.txt")
-	if got, err := os.ReadFile(linked); err != nil {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	payload := []byte("hello\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "subdir/file.txt", Mode: 0o644, Size: int64(len(payload))}); err != nil {
+		t.Fatalf("WriteHeader: %v", err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	err := untarIntoDirectory(bytes.NewReader(buf.Bytes()), destDir)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "must not be a symbolic link") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "file.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected file outside destination: %v", err)
+	}
+}
+
+func TestUntarSingleFileToPathWritesRegularFile(t *testing.T) {
+	destPath := filepath.Join(t.TempDir(), "report.txt")
+	payload := []byte("hello\n")
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "dave.txt", Mode: 0o644, Size: int64(len(payload))}); err != nil {
+		t.Fatalf("WriteHeader: %v", err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if err := untarSingleFileToPath(bytes.NewReader(buf.Bytes()), destPath); err != nil {
+		t.Fatalf("untarSingleFileToPath: %v", err)
+	}
+
+	got, err := os.ReadFile(destPath)
+	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
-	} else if string(got) != string(payload) {
-		t.Fatalf("linked payload mismatch: got %q want %q", string(got), string(payload))
 	}
-	origInfo, err := os.Stat(original)
-	if err != nil {
-		t.Fatalf("Stat original: %v", err)
+	if string(got) != string(payload) {
+		t.Fatalf("payload mismatch: got %q want %q", string(got), string(payload))
 	}
-	linkInfo, err := os.Stat(linked)
-	if err != nil {
-		t.Fatalf("Stat linked: %v", err)
+}
+
+func TestUntarSingleFileToPathRejectsMultipleEntries(t *testing.T) {
+	destPath := filepath.Join(t.TempDir(), "report.txt")
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, name := range []string{"one.txt", "two.txt"} {
+		payload := []byte(name)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(payload))}); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		if _, err := tw.Write(payload); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
 	}
-	if !os.SameFile(origInfo, linkInfo) {
-		t.Fatalf("expected %s and %s to be hard linked", original, linked)
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	err := untarSingleFileToPath(bytes.NewReader(buf.Bytes()), destPath)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "multiple entries") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestUntarSingleFileToPathRejectsDirectoryEntry(t *testing.T) {
+	destPath := filepath.Join(t.TempDir(), "report.txt")
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "dist/", Typeflag: tar.TypeDir, Mode: 0o755}); err != nil {
+		t.Fatalf("WriteHeader: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	err := untarSingleFileToPath(bytes.NewReader(buf.Bytes()), destPath)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "only regular files are supported") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

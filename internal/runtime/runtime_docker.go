@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -362,32 +363,39 @@ func (r *DockerRuntime) List(ctx context.Context) ([]Container, error) {
 }
 
 func (r *DockerRuntime) CopyTo(ctx context.Context, containerName, hostSourcePath, containerDestDir string) error {
-	if _, err := r.existingContainerDir(ctx, containerName, containerDestDir); err != nil {
-		return err
-	}
-
 	source, err := filepath.Abs(hostSourcePath)
 	if err != nil {
 		return fmt.Errorf("resolve host source %s: %w", hostSourcePath, err)
 	}
-	content, err := tarPath(source)
+	sourceInfo, err := os.Lstat(source)
+	if err != nil {
+		return fmt.Errorf("stat host source %s: %w", hostSourcePath, err)
+	}
+
+	targetDir, archiveName, err := r.resolveCopyToTarget(ctx, containerName, containerDestDir, sourceInfo)
+	if err != nil {
+		return err
+	}
+
+	content, err := tarPathAs(source, archiveName)
 	if err != nil {
 		return fmt.Errorf("archive host source %s: %w", hostSourcePath, err)
 	}
 	defer content.Close()
 
-	if err := r.client.CopyToContainer(ctx, containerName, containerDestDir, content, types.CopyToContainerOptions{}); err != nil {
+	if err := r.client.CopyToContainer(ctx, containerName, targetDir, content, types.CopyToContainerOptions{}); err != nil {
 		return fmt.Errorf("copy %s to %s:%s: %w", hostSourcePath, containerName, containerDestDir, err)
 	}
 	return nil
 }
 
 func (r *DockerRuntime) CopyFrom(ctx context.Context, containerName, containerSourcePath, hostDestDir string) error {
-	if _, err := existingHostDir(hostDestDir); err != nil {
+	hostTargetKind, err := classifyHostCopyTarget(hostDestDir)
+	if err != nil {
 		return err
 	}
 
-	content, _, err := r.client.CopyFromContainer(ctx, containerName, containerSourcePath)
+	content, stat, err := r.client.CopyFromContainer(ctx, containerName, containerSourcePath)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return fmt.Errorf("container path %s:%s: %w", containerName, containerSourcePath, ErrNotFound)
@@ -396,8 +404,20 @@ func (r *DockerRuntime) CopyFrom(ctx context.Context, containerName, containerSo
 	}
 	defer content.Close()
 
-	if err := untarIntoDirectory(content, hostDestDir); err != nil {
-		return fmt.Errorf("extract %s:%s into %s: %w", containerName, containerSourcePath, hostDestDir, err)
+	switch hostTargetKind {
+	case hostCopyTargetDirectory:
+		if err := untarIntoDirectory(content, hostDestDir); err != nil {
+			return fmt.Errorf("extract %s:%s into %s: %w", containerName, containerSourcePath, hostDestDir, err)
+		}
+	case hostCopyTargetFile:
+		if stat.Mode.IsDir() {
+			return fmt.Errorf("container source %s:%s is a directory; host destination %s must be an existing directory", containerName, containerSourcePath, hostDestDir)
+		}
+		if err := untarSingleFileToPath(content, hostDestDir); err != nil {
+			return fmt.Errorf("extract %s:%s to %s: %w", containerName, containerSourcePath, hostDestDir, err)
+		}
+	default:
+		return fmt.Errorf("unknown host copy target kind for %s", hostDestDir)
 	}
 	return nil
 }
@@ -522,14 +542,75 @@ func existingHostDir(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve host destination %s: %w", path, err)
 	}
-	info, err := os.Stat(abs)
+	info, err := os.Lstat(abs)
 	if err != nil {
 		return "", fmt.Errorf("stat host destination %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("host destination %s must not be a symbolic link", path)
 	}
 	if !info.IsDir() {
 		return "", fmt.Errorf("host destination %s is not a directory", path)
 	}
 	return abs, nil
+}
+
+type hostCopyTargetKind int
+
+const (
+	hostCopyTargetDirectory hostCopyTargetKind = iota
+	hostCopyTargetFile
+)
+
+func classifyHostCopyTarget(path string) (hostCopyTargetKind, error) {
+	info, err := os.Lstat(path)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return 0, fmt.Errorf("host destination %s must not be a symbolic link", path)
+		}
+		if info.IsDir() {
+			return hostCopyTargetDirectory, nil
+		}
+		if err := ensureSingleFileTarget(path); err != nil {
+			return 0, err
+		}
+		return hostCopyTargetFile, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("stat host destination %s: %w", path, err)
+	}
+	if err := ensureSingleFileTarget(path); err != nil {
+		return 0, err
+	}
+	return hostCopyTargetFile, nil
+}
+
+func (r *DockerRuntime) resolveCopyToTarget(ctx context.Context, containerName, containerDestPath string, sourceInfo os.FileInfo) (string, string, error) {
+	stat, err := r.client.ContainerStatPath(ctx, containerName, containerDestPath)
+	if err == nil {
+		if stat.Mode.IsDir() {
+			return containerDestPath, sourceInfo.Name(), nil
+		}
+		if sourceInfo.IsDir() {
+			return "", "", fmt.Errorf("host source %s is a directory; container destination %s:%s must be an existing directory", sourceInfo.Name(), containerName, containerDestPath)
+		}
+		parent := pathpkg.Dir(containerDestPath)
+		if _, err := r.existingContainerDir(ctx, containerName, parent); err != nil {
+			return "", "", err
+		}
+		return parent, pathpkg.Base(containerDestPath), nil
+	}
+	if !errdefs.IsNotFound(err) {
+		return "", "", fmt.Errorf("stat container path %s:%s: %w", containerName, containerDestPath, err)
+	}
+	if sourceInfo.IsDir() {
+		return "", "", fmt.Errorf("host source %s is a directory; container destination %s:%s must be an existing directory", sourceInfo.Name(), containerName, containerDestPath)
+	}
+	parent := pathpkg.Dir(containerDestPath)
+	if _, err := r.existingContainerDir(ctx, containerName, parent); err != nil {
+		return "", "", err
+	}
+	return parent, pathpkg.Base(containerDestPath), nil
 }
 
 func (r *DockerRuntime) existingContainerDir(ctx context.Context, containerName, path string) (types.ContainerPathStat, error) {
