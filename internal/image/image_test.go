@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -129,5 +130,33 @@ func TestComputeImageFingerprintIncludesThemeAssets(t *testing.T) {
 	}
 	if before == after {
 		t.Fatal("theme asset change did not affect image fingerprint")
+	}
+}
+
+func TestArkZshrcDisablesWizardAndLoadsConfigBeforeTheme(t *testing.T) {
+	data, err := readEmbeddedImageAsset(embeddedImageAsset{
+		Name: "ark-zshrc",
+		Path: "assets/ark-zshrc",
+		Perm: 0o644,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+
+	if !strings.Contains(text, "export POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true") {
+		t.Fatal("ark-zshrc does not disable the Powerlevel10k configuration wizard")
+	}
+
+	configIndex := strings.Index(text, "[[ -r /etc/ark/p10k.zsh ]] && source /etc/ark/p10k.zsh")
+	if configIndex == -1 {
+		t.Fatal("ark-zshrc does not source /etc/ark/p10k.zsh")
+	}
+	themeIndex := strings.Index(text, "source /usr/share/powerlevel10k/powerlevel10k.zsh-theme")
+	if themeIndex == -1 {
+		t.Fatal("ark-zshrc does not source the Powerlevel10k theme")
+	}
+	if configIndex > themeIndex {
+		t.Fatal("ark-zshrc loads /etc/ark/p10k.zsh after the Powerlevel10k theme")
 	}
 }

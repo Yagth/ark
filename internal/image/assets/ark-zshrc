@@ -1,3 +1,5 @@
+export POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true
+[[ -r /etc/ark/p10k.zsh ]] && source /etc/ark/p10k.zsh
 source /usr/share/powerlevel10k/powerlevel10k.zsh-theme
 
 source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
@@ -13,5 +15,3 @@ alias ls='ls --color=auto'
 alias ll='ls -lah --color=auto'
 alias la='ls -A --color=auto'
 alias l='ls -CF --color=auto'
-
-[[ -r /etc/ark/p10k.zsh ]] && source /etc/ark/p10k.zsh
