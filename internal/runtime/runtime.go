@@ -17,6 +17,8 @@ type Runtime interface {
 	Start(ctx context.Context, containerName string) error
 	Stop(ctx context.Context, containerName string, timeoutSeconds int) error
 	Remove(ctx context.Context, containerName string, force bool) error
+	CopyTo(ctx context.Context, containerName, hostSourcePath, containerDestDir string) error
+	CopyFrom(ctx context.Context, containerName, containerSourcePath, hostDestDir string) error
 
 	Exec(ctx context.Context, containerName string, spec ExecSpec) error
 	Inspect(ctx context.Context, containerName string) (*Container, error)

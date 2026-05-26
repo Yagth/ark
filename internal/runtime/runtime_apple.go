@@ -36,6 +36,12 @@ func (r *AppleRuntime) Start(context.Context, string) error          { return r.
 func (r *AppleRuntime) Stop(context.Context, string, int) error      { return r.notSupported("stop") }
 func (r *AppleRuntime) Remove(context.Context, string, bool) error   { return r.notSupported("remove") }
 func (r *AppleRuntime) Exec(context.Context, string, ExecSpec) error { return r.notSupported("exec") }
+func (r *AppleRuntime) CopyTo(context.Context, string, string, string) error {
+	return r.notSupported("copy to")
+}
+func (r *AppleRuntime) CopyFrom(context.Context, string, string, string) error {
+	return r.notSupported("copy from")
+}
 func (r *AppleRuntime) Inspect(context.Context, string) (*Container, error) {
 	return nil, r.notSupported("inspect")
 }

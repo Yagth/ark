@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -360,6 +361,47 @@ func (r *DockerRuntime) List(ctx context.Context) ([]Container, error) {
 	return out, nil
 }
 
+func (r *DockerRuntime) CopyTo(ctx context.Context, containerName, hostSourcePath, containerDestDir string) error {
+	if _, err := r.existingContainerDir(ctx, containerName, containerDestDir); err != nil {
+		return err
+	}
+
+	source, err := filepath.Abs(hostSourcePath)
+	if err != nil {
+		return fmt.Errorf("resolve host source %s: %w", hostSourcePath, err)
+	}
+	content, err := tarPath(source)
+	if err != nil {
+		return fmt.Errorf("archive host source %s: %w", hostSourcePath, err)
+	}
+	defer content.Close()
+
+	if err := r.client.CopyToContainer(ctx, containerName, containerDestDir, content, types.CopyToContainerOptions{}); err != nil {
+		return fmt.Errorf("copy %s to %s:%s: %w", hostSourcePath, containerName, containerDestDir, err)
+	}
+	return nil
+}
+
+func (r *DockerRuntime) CopyFrom(ctx context.Context, containerName, containerSourcePath, hostDestDir string) error {
+	if _, err := existingHostDir(hostDestDir); err != nil {
+		return err
+	}
+
+	content, _, err := r.client.CopyFromContainer(ctx, containerName, containerSourcePath)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return fmt.Errorf("container path %s:%s: %w", containerName, containerSourcePath, ErrNotFound)
+		}
+		return fmt.Errorf("copy %s:%s to %s: %w", containerName, containerSourcePath, hostDestDir, err)
+	}
+	defer content.Close()
+
+	if err := untarIntoDirectory(content, hostDestDir); err != nil {
+		return fmt.Errorf("extract %s:%s into %s: %w", containerName, containerSourcePath, hostDestDir, err)
+	}
+	return nil
+}
+
 func (r *DockerRuntime) CreateVolume(ctx context.Context, name string) error {
 	if name == "" {
 		return nil
@@ -473,4 +515,33 @@ func writerOrDefault(w io.Writer, fallback io.Writer) io.Writer {
 		return w
 	}
 	return fallback
+}
+
+func existingHostDir(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve host destination %s: %w", path, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("stat host destination %s: %w", path, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("host destination %s is not a directory", path)
+	}
+	return abs, nil
+}
+
+func (r *DockerRuntime) existingContainerDir(ctx context.Context, containerName, path string) (types.ContainerPathStat, error) {
+	stat, err := r.client.ContainerStatPath(ctx, containerName, path)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return types.ContainerPathStat{}, fmt.Errorf("container path %s:%s: %w", containerName, path, ErrNotFound)
+		}
+		return types.ContainerPathStat{}, fmt.Errorf("stat container path %s:%s: %w", containerName, path, err)
+	}
+	if !stat.Mode.IsDir() {
+		return types.ContainerPathStat{}, fmt.Errorf("container destination %s:%s is not a directory", containerName, path)
+	}
+	return stat, nil
 }

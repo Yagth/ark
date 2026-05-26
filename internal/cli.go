@@ -109,6 +109,7 @@ func (a *App) rootCommand(ctx context.Context) *cobra.Command {
 	addPortFlags(root, &ports)
 
 	root.AddCommand(a.initCommand())
+	root.AddCommand(a.cpCommand())
 	root.AddCommand(a.startCommand())
 	root.AddCommand(a.editCommand())
 	root.AddCommand(a.stopCommand())
@@ -168,6 +169,18 @@ func (a *App) initCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&noDocker, "no-docker", false, "disable Docker-in-container for this project")
 	addPortFlags(cmd, &opts.Ports)
 	return cmd
+}
+
+func (a *App) cpCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:     "cp <src> <dst>",
+		Short:   "copy files between host and project",
+		GroupID: "projects",
+		Args:    cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return a.CopyPath(cmd.Context(), args[0], args[1])
+		},
+	}
 }
 
 func (a *App) devcontainerCommand() *cobra.Command {
