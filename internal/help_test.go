@@ -40,6 +40,7 @@ func TestRootHelpShowsCommandGroups(t *testing.T) {
 		"ARK",
 		"INSIDE A PROJECT",
 		"init        create a project",
+		"cp          copy files between host and project",
 		"edit        open a project in your editor",
 		"rebuild     recreate from the current base image",
 		"config      show or edit ark config",

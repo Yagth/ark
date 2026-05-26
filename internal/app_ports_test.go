@@ -325,10 +325,18 @@ type fakePortRuntime struct {
 	createSpecs    []CreateSpec
 	calls          []string
 	createdVolumes []string
+	copyToCalls    []fakeCopyCall
+	copyFromCalls  []fakeCopyCall
 	imageExists    bool
 	imageExistsSet bool
 	imageExistsTag []string
 	buildImageSpec []BuildImageSpec
+}
+
+type fakeCopyCall struct {
+	containerName string
+	sourcePath    string
+	destPath      string
 }
 
 func (f *fakePortRuntime) Name() string {
@@ -370,6 +378,26 @@ func (f *fakePortRuntime) Stop(context.Context, string, int) error {
 
 func (f *fakePortRuntime) Remove(context.Context, string, bool) error {
 	f.calls = append(f.calls, "Remove")
+	return nil
+}
+
+func (f *fakePortRuntime) CopyTo(_ context.Context, containerName, hostSourcePath, containerDestDir string) error {
+	f.calls = append(f.calls, "CopyTo")
+	f.copyToCalls = append(f.copyToCalls, fakeCopyCall{
+		containerName: containerName,
+		sourcePath:    hostSourcePath,
+		destPath:      containerDestDir,
+	})
+	return nil
+}
+
+func (f *fakePortRuntime) CopyFrom(_ context.Context, containerName, containerSourcePath, hostDestDir string) error {
+	f.calls = append(f.calls, "CopyFrom")
+	f.copyFromCalls = append(f.copyFromCalls, fakeCopyCall{
+		containerName: containerName,
+		sourcePath:    containerSourcePath,
+		destPath:      hostDestDir,
+	})
 	return nil
 }
 
